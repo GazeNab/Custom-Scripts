@@ -1,0 +1,526 @@
+--// Bomb Immunity & Timebomb Mirror GUI
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local StarterGui = game:GetService("StarterGui")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local playerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+-- 1. FRAMEWORK & WINDOW ISOLATION
+local GUI_NAME = "UniqueBombImmunityGui"
+local existingGui = CoreGui:FindFirstChild(GUI_NAME) or playerGui:FindFirstChild(GUI_NAME)
+if existingGui then
+	existingGui:Destroy()
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = GUI_NAME
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+local success = pcall(function()
+	ScreenGui.Parent = CoreGui
+end)
+if not success then
+	ScreenGui.Parent = playerGui
+end
+
+-- State Tracking & Keybind Configuration
+local immunityEnabled = false
+local autoImmunityEnabled = false
+local immunityThreshold = 3
+local TOGGLE_KEY = Enum.KeyCode.Minus
+
+-- Connection Trackers for Clean Up
+local keybindConnection = nil
+local antiFlingConnections = {}
+local antiRagdollConnections = {}
+
+local startImmunity, stopImmunity, toggleImmunityState
+
+-- Clean State Reset
+stopImmunity = function()
+	immunityEnabled = false
+end
+
+local function stopAntiFling()
+	for _, conn in ipairs(antiFlingConnections) do
+		if conn then
+			conn:Disconnect()
+		end
+	end
+	antiFlingConnections = {}
+end
+
+local function stopAntiRagdoll()
+	for _, conn in ipairs(antiRagdollConnections) do
+		if conn then
+			conn:Disconnect()
+		end
+	end
+	antiRagdollConnections = {}
+end
+
+-- 2. ANTI-RAGDOLL CORE LOGIC
+local function setupAntiRagdoll(character)
+	if not character then return end
+	
+	local humanoid = character:WaitForChild("Humanoid", 5)
+	if not humanoid then return end
+
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.Physics, false)
+
+	local stateConn = humanoid.StateChanged:Connect(function(_, newState)
+		if newState == Enum.HumanoidStateType.Ragdoll 
+		or newState == Enum.HumanoidStateType.FallingDown 
+		or newState == Enum.HumanoidStateType.Physics then
+			humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end
+	end)
+	table.insert(antiRagdollConnections, stateConn)
+
+	local function disableRagdollJoints(descendant)
+		if descendant:IsA("BallSocketConstraint") or descendant:IsA("HingeConstraint") then
+			if descendant.Name:lower():find("ragdoll") then
+				descendant.Enabled = false
+			end
+		end
+	end
+
+	for _, desc in ipairs(character:GetDescendants()) do
+		disableRagdollJoints(desc)
+	end
+
+	local descConn = character.DescendantAdded:Connect(disableRagdollJoints)
+	table.insert(antiRagdollConnections, descConn)
+end
+
+local function initAntiRagdoll()
+	stopAntiRagdoll()
+
+	if LocalPlayer.Character then
+		setupAntiRagdoll(LocalPlayer.Character)
+	end
+
+	local charConn = LocalPlayer.CharacterAdded:Connect(function(newChar)
+		task.wait(0.2)
+		setupAntiRagdoll(newChar)
+	end)
+	table.insert(antiRagdollConnections, charConn)
+end
+
+-- 3. ANTI-FLING & COLLISION BUFFER CORE LOGIC
+local function initAntiFling()
+	if #antiFlingConnections > 0 then return end
+
+	local function applyAntiFling()
+		for _, v in ipairs(Workspace:GetDescendants()) do
+			if v and v:IsA("BasePart") and v.Name == "HumanoidRootPart" and v.Anchored == false then
+				local character = LocalPlayer.Character
+				if character and not v:IsDescendantOf(character) then 
+					local hbConn = RunService.Heartbeat:Connect(function()
+						v.CustomPhysicalProperties = PhysicalProperties.new(0, 0, 0, 0, 0)
+						v.Velocity = Vector3.new(0, v.Velocity.Y, 0)
+						v.RotVelocity = Vector3.new(0, 0, 0)
+						v.CanCollide = false
+					end)
+					table.insert(antiFlingConnections, hbConn)
+				end
+			end
+		end
+	end
+
+	applyAntiFling()
+
+	local addedConn = Workspace.DescendantAdded:Connect(function(part)
+		if part:IsA("BasePart") and part.Name == "HumanoidRootPart" then
+			task.wait(1)
+			applyAntiFling()
+		end
+	end)
+	table.insert(antiFlingConnections, addedConn)
+
+	if LocalPlayer.Character then
+		setupAntiRagdoll(LocalPlayer.Character)
+	end
+	
+	local charAddedConn = LocalPlayer.CharacterAdded:Connect(function(newChar)
+		task.wait(1)
+		applyAntiFling()
+		setupAntiRagdoll(newChar)
+	end)
+	table.insert(antiFlingConnections, charAddedConn)
+end
+
+-- 4. UI CREATION & DESIGN
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.new(0, 200, 0, 195)
+MainFrame.Position = UDim2.new(0.40, 0, 0.40, 0)
+MainFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 25)
+MainFrame.BorderSizePixel = 0
+MainFrame.Active = true
+MainFrame.Draggable = true
+MainFrame.ClipsDescendants = true
+MainFrame.Parent = ScreenGui
+
+local MainCorner = Instance.new("UICorner")
+MainCorner.CornerRadius = UDim.new(0, 6)
+MainCorner.Parent = MainFrame
+
+local MainStroke = Instance.new("UIStroke")
+MainStroke.Thickness = 1.2
+MainStroke.Color = Color3.fromRGB(60, 140, 255)
+MainStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+MainStroke.Parent = MainFrame
+
+-- Header Bar
+local Header = Instance.new("Frame")
+Header.Name = "Header"
+Header.Size = UDim2.new(1, 0, 0, 30)
+Header.Position = UDim2.new(0, 0, 0, 0)
+Header.BackgroundColor3 = Color3.fromRGB(28, 28, 35)
+Header.BorderSizePixel = 0
+Header.Parent = MainFrame
+
+local HeaderCorner = Instance.new("UICorner")
+HeaderCorner.CornerRadius = UDim.new(0, 6)
+HeaderCorner.Parent = Header
+
+local TitleLabel = Instance.new("TextLabel")
+TitleLabel.Name = "TitleLabel"
+TitleLabel.Size = UDim2.new(1, -110, 1, 0)
+TitleLabel.Position = UDim2.new(0, 10, 0, 0)
+TitleLabel.BackgroundTransparency = 1
+TitleLabel.Font = Enum.Font.GothamBlack
+TitleLabel.Text = "Bomb Shield [-]"
+TitleLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+TitleLabel.TextSize = 13
+TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+TitleLabel.Parent = Header
+
+local miniTimerLabel = Instance.new("TextLabel", Header)
+miniTimerLabel.Name = "MiniTimerLabel"
+miniTimerLabel.Size = UDim2.new(0, 50, 1, 0)
+miniTimerLabel.Position = UDim2.new(1, -95, 0, 0)
+miniTimerLabel.BackgroundTransparency = 1
+miniTimerLabel.Font = Enum.Font.GothamBold
+miniTimerLabel.Text = ""
+miniTimerLabel.TextColor3 = Color3.fromRGB(50, 255, 120)
+miniTimerLabel.TextSize = 12
+miniTimerLabel.Visible = false
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Name = "CloseBtn"
+CloseBtn.Size = UDim2.new(0, 20, 0, 20)
+CloseBtn.Position = UDim2.new(1, -26, 0, 5)
+CloseBtn.BackgroundColor3 = Color3.fromRGB(180, 40, 40)
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.Text = "×"
+CloseBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+CloseBtn.TextSize = 14
+CloseBtn.AutoButtonColor = false
+CloseBtn.Parent = Header
+
+Instance.new("UICorner", CloseBtn).CornerRadius = UDim.new(0, 4)
+
+local MinimizeBtn = Instance.new("TextButton")
+MinimizeBtn.Name = "MinimizeBtn"
+MinimizeBtn.Size = UDim2.new(0, 20, 0, 20)
+MinimizeBtn.Position = UDim2.new(1, -50, 0, 5)
+MinimizeBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 50)
+MinimizeBtn.Font = Enum.Font.GothamBold
+MinimizeBtn.Text = "-"
+MinimizeBtn.TextColor3 = Color3.fromRGB(200, 200, 200)
+MinimizeBtn.TextSize = 14
+MinimizeBtn.AutoButtonColor = false
+MinimizeBtn.Parent = Header
+
+Instance.new("UICorner", MinimizeBtn).CornerRadius = UDim.new(0, 4)
+
+-- Content Container
+local ContentFrame = Instance.new("Frame")
+ContentFrame.Name = "ContentFrame"
+ContentFrame.Size = UDim2.new(1, -16, 0, 218)
+ContentFrame.Position = UDim2.new(0, 8, 0, 36)
+ContentFrame.BackgroundTransparency = 1
+ContentFrame.Parent = MainFrame
+
+-- Action Toggle Button (Immunity)
+local ToggleBtn = Instance.new("TextButton")
+ToggleBtn.Name = "ToggleBtn"
+ToggleBtn.Size = UDim2.new(1, 0, 0, 28)
+ToggleBtn.Position = UDim2.new(0, 0, 0, 0)
+ToggleBtn.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+ToggleBtn.Font = Enum.Font.GothamBold
+ToggleBtn.Text = "SHIELD: OFF [-]"
+ToggleBtn.TextColor3 = Color3.fromRGB(220, 60, 60)
+ToggleBtn.TextSize = 12
+ToggleBtn.AutoButtonColor = false
+ToggleBtn.Parent = ContentFrame
+
+local ToggleCorner = Instance.new("UICorner")
+ToggleCorner.CornerRadius = UDim.new(0, 5)
+ToggleCorner.Parent = ToggleBtn
+
+local ToggleStroke = Instance.new("UIStroke")
+ToggleStroke.Thickness = 1
+ToggleStroke.Color = Color3.fromRGB(55, 55, 65)
+ToggleStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+ToggleStroke.Parent = ToggleBtn
+
+-- Auto Shield Toggle Button
+local AutoShieldBtn = Instance.new("TextButton")
+AutoShieldBtn.Name = "AutoShieldBtn"
+AutoShieldBtn.Size = UDim2.new(1, 0, 0, 28)
+AutoShieldBtn.Position = UDim2.new(0, 0, 0, 32)
+AutoShieldBtn.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+AutoShieldBtn.Font = Enum.Font.GothamBold
+AutoShieldBtn.Text = "AUTO SHIELD: OFF"
+AutoShieldBtn.TextColor3 = Color3.fromRGB(220, 60, 60)
+AutoShieldBtn.TextSize = 12
+AutoShieldBtn.AutoButtonColor = false
+AutoShieldBtn.Parent = ContentFrame
+
+local AutoShieldCorner = Instance.new("UICorner")
+AutoShieldCorner.CornerRadius = UDim.new(0, 5)
+AutoShieldCorner.Parent = AutoShieldBtn
+
+local AutoShieldStroke = Instance.new("UIStroke")
+AutoShieldStroke.Thickness = 1
+AutoShieldStroke.Color = Color3.fromRGB(55, 55, 65)
+AutoShieldStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+AutoShieldStroke.Parent = AutoShieldBtn
+
+-- Threshold Textbox Container/Input
+local ThresholdBox = Instance.new("TextBox")
+ThresholdBox.Name = "ThresholdBox"
+ThresholdBox.Size = UDim2.new(1, 0, 0, 26)
+ThresholdBox.Position = UDim2.new(0, 0, 0, 64)
+ThresholdBox.BackgroundColor3 = Color3.fromRGB(30, 30, 35)
+ThresholdBox.Font = Enum.Font.GothamBold
+ThresholdBox.Text = "3"
+ThresholdBox.TextColor3 = Color3.fromRGB(255, 255, 255)
+ThresholdBox.TextSize = 12
+ThresholdBox.PlaceholderText = "Max Timer (e.g. 3)"
+ThresholdBox.ClearTextOnFocus = false
+ThresholdBox.Parent = ContentFrame
+
+Instance.new("UICorner", ThresholdBox).CornerRadius = UDim.new(0, 4)
+local ThresholdStroke = Instance.new("UIStroke", ThresholdBox)
+ThresholdStroke.Color = Color3.fromRGB(60, 60, 70)
+ThresholdStroke.Thickness = 1
+
+-- Holder Display Label
+local holderLabel = Instance.new("TextLabel", ContentFrame)
+holderLabel.Size = UDim2.new(1, 0, 0, 26)
+holderLabel.Position = UDim2.new(0, 0, 0, 96)
+holderLabel.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+holderLabel.TextColor3 = Color3.fromRGB(100, 180, 255)
+holderLabel.Font = Enum.Font.GothamBold
+holderLabel.TextSize = 12
+holderLabel.Text = "Holder: Searching..."
+holderLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+Instance.new("UICorner", holderLabel).CornerRadius = UDim.new(0, 4)
+local holderStroke = Instance.new("UIStroke", holderLabel)
+holderStroke.Color = Color3.fromRGB(60, 60, 60)
+holderStroke.Thickness = 1
+
+-- Timer Display Label
+local displayLabel = Instance.new("TextLabel", ContentFrame)
+displayLabel.Size = UDim2.new(1, 0, 0, 32)
+displayLabel.Position = UDim2.new(0, 0, 0, 128)
+displayLabel.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
+displayLabel.TextColor3 = Color3.fromRGB(50, 255, 120)
+displayLabel.Font = Enum.Font.GothamBold
+displayLabel.TextSize = 14
+displayLabel.Text = "Time: Waiting..."
+displayLabel.TextXAlignment = Enum.TextXAlignment.Left
+
+Instance.new("UICorner", displayLabel).CornerRadius = UDim.new(0, 4)
+local displayStroke = Instance.new("UIStroke", displayLabel)
+displayStroke.Color = Color3.fromRGB(60, 60, 60)
+displayStroke.Thickness = 1
+
+-- 5. LOGIC & ROUTINES
+
+local updateManualButtonUI, updateAutoButtonUI
+
+startImmunity = function()
+	if immunityEnabled then return end
+	immunityEnabled = true
+	initAntiFling()
+	initAntiRagdoll()
+	updateManualButtonUI(true)
+end
+
+stopImmunity = function()
+	immunityEnabled = false
+	stopAntiFling()
+	stopAntiRagdoll()
+	updateManualButtonUI(false)
+end
+
+updateManualButtonUI = function(isOn)
+	if isOn then
+		ToggleBtn.Text = "SHIELD: ON [-]"
+		ToggleBtn.TextColor3 = Color3.fromRGB(60, 220, 120)
+		ToggleBtn.BackgroundColor3 = Color3.fromRGB(25, 45, 30)
+		ToggleStroke.Color = Color3.fromRGB(60, 220, 120)
+	else
+		ToggleBtn.Text = "SHIELD: OFF [-]"
+		ToggleBtn.TextColor3 = Color3.fromRGB(220, 60, 60)
+		ToggleBtn.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+		ToggleStroke.Color = Color3.fromRGB(55, 55, 65)
+	end
+end
+
+updateAutoButtonUI = function(isOn)
+	if isOn then
+		AutoShieldBtn.Text = "AUTO SHIELD: ON"
+		AutoShieldBtn.TextColor3 = Color3.fromRGB(60, 220, 120)
+		AutoShieldBtn.BackgroundColor3 = Color3.fromRGB(25, 45, 30)
+		AutoShieldStroke.Color = Color3.fromRGB(60, 220, 120)
+	else
+		AutoShieldBtn.Text = "AUTO SHIELD: OFF"
+		AutoShieldBtn.TextColor3 = Color3.fromRGB(220, 60, 60)
+		AutoShieldBtn.BackgroundColor3 = Color3.fromRGB(35, 35, 45)
+		AutoShieldStroke.Color = Color3.fromRGB(55, 55, 65)
+	end
+end
+
+toggleImmunityState = function()
+	if immunityEnabled then
+		stopImmunity()
+	else
+		if autoShieldEnabled then
+			autoShieldEnabled = false
+			updateAutoButtonUI(false)
+		end
+		startImmunity()
+	end
+end
+
+ToggleBtn.MouseButton1Click:Connect(toggleImmunityState)
+
+AutoShieldBtn.MouseButton1Click = AutoShieldBtn.MouseButton1Click or function() end
+-- Handle Auto Shield click toggle state logic
+local autoShieldActiveState = false
+AutoShieldBtn.MouseButton1Click:Connect(function()
+	autoShieldActiveState = not autoShieldActiveState
+	updateAutoButtonUI(autoShieldActiveState)
+	
+	if autoShieldActiveState and immunityEnabled then
+		stopImmunity()
+	elseif not autoShieldActiveState and immunityEnabled then
+		stopImmunity()
+	end
+end)
+
+ThresholdBox:GetPropertyChangedSignal("Text"):Connect(function()
+	local val = tonumber(ThresholdBox.Text)
+	if val then
+		immunityThreshold = val
+	end
+end)
+
+keybindConnection = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed then return end
+	if input.KeyCode == TOGGLE_KEY then
+		toggleImmunityState()
+	end
+end)
+
+local function findBombData()
+	for _, child in ipairs(Workspace:GetChildren()) do
+		local timebomb = child:FindFirstChild("Timebomb")
+		if timebomb then
+			local timer = timebomb:FindFirstChild("Timer")
+			local textLabels = timer and timer:FindFirstChild("TextLabels")
+			local timeText = textLabels and textLabels:FindFirstChild("Time")
+			if timeText then
+				return child.Name, timeText
+			end
+		end
+	end
+	return nil, nil
+end
+
+local mirrorConnection
+mirrorConnection = RunService.RenderStepped:Connect(function()
+	local holderName, targetPath = findBombData()
+	
+	if holderName and targetPath and targetPath.Parent then
+		holderLabel.Text = "Holder: " .. holderName
+		local rawText = tostring(targetPath.Text)
+		displayLabel.Text = "Time: " .. rawText
+		miniTimerLabel.Text = rawText
+		
+		if autoShieldActiveState then
+			local cleanedNumber = tonumber(rawText:gsub("[^%d]", ""))
+			if cleanedNumber then
+				if cleanedNumber >= 1 and cleanedNumber <= immunityThreshold then
+					if not immunityEnabled then
+						startImmunity()
+					end
+				else
+					if immunityEnabled then
+						stopImmunity()
+					end
+				end
+			end
+		end
+	else
+		holderLabel.Text = "Holder: None"
+		displayLabel.Text = "Time: Not Found"
+		miniTimerLabel.Text = "--"
+		
+		if autoShieldActiveState and immunityEnabled then
+			stopImmunity()
+		end
+	end
+end)
+
+-- Minimize System
+local minimized = false
+local normalSize = UDim2.new(0, 200, 0, 195)
+local minimizedSize = UDim2.new(0, 200, 0, 30)
+local tweenInfo = TweenInfo.new(0.2, Enum.EasingStyle.Quart, Enum.EasingDirection.Out)
+
+MinimizeBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	MinimizeBtn.Text = minimized and "+" or "-"
+	ContentFrame.Visible = not minimized
+	miniTimerLabel.Visible = minimized
+	
+	TweenService:Create(MainFrame, tweenInfo, {
+		Size = minimized and minimizedSize or normalSize
+	}):Play()
+end)
+
+-- Close Button & Full Cleanup Handler
+local function cleanup()
+	stopImmunity()
+	if keybindConnection then
+		keybindConnection:Disconnect()
+		keybindConnection = nil
+	end
+	if mirrorConnection then
+		mirrorConnection:Disconnect()
+		mirrorConnection = nil
+	end
+end
+
+CloseBtn.MouseButton1Click:Connect(function()
+	cleanup()
+	ScreenGui:Destroy()
+end)
+
+ScreenGui.Destroying:Connect(cleanup)
