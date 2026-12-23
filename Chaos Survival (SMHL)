@@ -46,7 +46,7 @@ local TIMERV1           = "1:43"
 local TIMERV2           = "0:02"
 local TIMERV3           = "0:30"
 local TIMERV4           = "0:01"
-local Delay             = 0.044
+local Delay             = 0.05
 local tileSize          = 4
 local fixedCenter       = Vector3.new(-5.18, 54.900, 2.2339)
 
